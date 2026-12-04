@@ -1046,6 +1046,10 @@ document.addEventListener('keydown', e => {
   await PW.init();
   route();
   if (!ok) toast('เบราว์เซอร์นี้เก็บงานไว้ไม่ได้ ส่งออกไฟล์ก่อนปิดแอปนะ');
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    const had = !!navigator.serviceWorker.controller; let done = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !done) { done = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => { r.update().catch(() => {}); document.addEventListener('visibilitychange', () => { if (!document.hidden) r.update().catch(() => {}); }); }).catch(() => {});
+  }
 })();
 }
