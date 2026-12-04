@@ -27,7 +27,7 @@ const lsSet = (k, v) => { try { localStorage.setItem('unmass.' + k, JSON.stringi
 
 /* ---------- icons + mascot ---------- */
 const I = {
-  back: '<path d="M15 5l-7 7 7 7"/>', plus: '<path d="M12 5v14M5 12h14"/>',
+  back: '<path d="M15 5l-7 7 7 7"/>', check: '<path d="M5 12l5 5 9-10"/>', plus: '<path d="M12 5v14M5 12h14"/>',
   img: '<rect x="3" y="4" width="18" height="16" rx="4"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
   cam: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   auto: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><path d="M10 13l2 2 3-4"/>',
@@ -102,6 +102,48 @@ const missionNo = b => 'Mission ' + String([...S.books.values()].sort((x, y) => 
 const saveBook = b => { b.updated = Date.now(); return DB.put('books', b); };
 const savePage = p => DB.put('pages', p);
 
+/* ---------- episodes: each reading session is one "ตอน" inside the same book ---------- */
+const EP_GAP = 6 * 3600e3;
+function epsList(book) {
+  if (!book.eps || !book.eps.length) { book.eps = [{ id: uid(), n: 1, at: book.created || Date.now(), start: null, read: false }]; DB.put('books', book); }
+  const first = book.eps[0].id, ids = new Set(book.eps.map(e => e.id));
+  for (const p of pagesOf(book)) if (!p.ep || !ids.has(p.ep)) { p.ep = first; savePage(p); }
+  return book.eps;
+}
+function epRange(ep, ps) {
+  if (!ps.length) return null;
+  let a = null;
+  if (ep.start != null && ep.start !== '') a = +ep.start;
+  else { const i = ps.findIndex(p => p.pageNo != null); if (i >= 0) a = ps[i].pageNo - i; }
+  return a == null || a < 1 ? null : [a, a + ps.length - 1];
+}
+function epsOf(book, onlyPages) {
+  const list = epsList(book), all = pagesOf(book), out = [];
+  for (const ep of list) {
+    const ps = all.filter(p => p.ep === ep.id);
+    if (!ps.length && ep !== list[list.length - 1]) continue;
+    out.push({ ep, pages: ps, range: epRange(ep, ps) });
+  }
+  out.forEach((e, i) => {
+    e.label = `ตอน ${e.ep.n}` + (e.range ? ` · หน้า ${e.range[0]}–${e.range[1]}` : '');
+    const pv = out[i - 1], nx = out[i + 1];
+    e.gap = pv && pv.range && e.range && e.range[0] > pv.range[1] + 1 ? [pv.range[1] + 1, e.range[0] - 1] : null;
+    e.nextStart = nx && nx.range ? nx.range[0] : null;
+  });
+  return onlyPages ? out.filter(e => e.pages.length) : out;
+}
+function newEpisode(book) {
+  const list = epsList(book), last = list[list.length - 1];
+  if (!pagesOf(book).some(p => p.ep === last.id)) return last;
+  const ep = { id: uid(), n: Math.max(...list.map(e => e.n)) + 1, at: Date.now(), start: null, read: false };
+  list.push(ep); return ep;
+}
+function targetEp(book) {
+  const list = epsList(book), last = list[list.length - 1];
+  return Date.now() - (last.last || last.at) > EP_GAP ? newEpisode(book) : last;
+}
+const dayTh = t => { const d = new Date(t), n = new Date(), y = new Date(n - 864e5); return d.toDateString() === n.toDateString() ? 'วันนี้' : d.toDateString() === y.toDateString() ? 'เมื่อวาน' : d.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' }); };
+
 /* ---------- image worker ---------- */
 const PW = {
   w: null, n: 0, cb: new Map(),
@@ -137,18 +179,19 @@ function addPhotos(book, files) {
   const list = [...files].filter(f => !f.type || f.type.startsWith('image/'));
   if (!list.length) return;
   S.pending += list.length; refreshBusy();
+  const ep = targetEp(book); ep.last = Date.now(); saveBook(book);
   for (const f of list) queue(async () => {
     try {
       const r = await PW.call('importPhoto', { blob: f, spread: book.opts.spread, rot: 0 });
       const ph = uid(); await putBlob('ph:' + ph, r.photo);
       for (let i = 0; i < r.sets.length; i++) {
-        const pg = { id: uid(), bookId: book.id, photo: ph, side: i, pts: r.sets[i], erase: [], text: '', words: [], ocr: 0, chapter: null, asImage: false, mode: null, finger: null };
+        const pg = { id: uid(), bookId: book.id, photo: ph, side: i, pts: r.sets[i], erase: [], text: '', words: [], ocr: 0, chapter: null, asImage: false, mode: null, finger: null, ep: ep.id };
         S.pages.set(pg.id, pg); book.order.push(pg.id);
         await renderPage(pg);
       }
       await saveBook(book); bumpCover(book);
     } catch (e) { console.error(e); toast('เปิดรูปไม่ได้ 1 รูป'); }
-    S.pending--; refreshBusy(); if (cur.name === 'book' && cur.book === book) { drawPages(book); drawStat(book); const m = $('#bMis'); if (m) m.textContent = `${missionNo(book)} · ${book.order.length} pages`; }
+    S.pending--; refreshBusy(); if (cur.name === 'book' && cur.book === book) { drawPages(book); drawStat(book); drawEpHint(book); const m = $('#bMis'); if (m) m.textContent = `${missionNo(book)} · ${book.order.length} pages`; }
   });
 }
 
@@ -173,6 +216,7 @@ function checks(book) {
   const ps = pagesOf(book), w = new Map();
   for (let i = 1; i < ps.length; i++) {
     const a = ps[i - 1], b = ps[i];
+    if (a.ep !== b.ep) continue;
     for (const [q, t] of [[a, 'หน้าก่อน'], [ps[i - 2], 'สองหน้าก่อน']]) if (q && (textSim(q.text, b.text) > .8 || inkSim(q.sig, b.sig) > .93)) { w.set(b.id, 'อาจถ่ายซ้ำกับ' + t); break; }
     if (a.pageNo != null && b.pageNo != null) {
       if (b.pageNo - a.pageNo > 1) w.set(b.id, `อาจข้ามหน้า (เลขหน้า ${a.pageNo} แล้วข้ามไป ${b.pageNo})`);
@@ -380,6 +424,7 @@ function viewBook(book) {
       <div class="row"><label class="btn pri" for="fAlbum">${ic('img')} เลือกรูปจากอัลบั้ม</label><input id="fAlbum" type="file" accept="image/*" multiple hidden>
       <label class="btn" for="fCam">${ic('cam')} ถ่ายรูป</label><input id="fCam" type="file" accept="image/*" capture="environment" hidden>
       <button class="btn" id="camAuto">${ic('auto')} ถ่ายต่อเนื่อง</button></div>
+      <div class="row ephint" id="epHint"></div>
       <div class="row"><label class="tog"><input type="checkbox" id="oSpread" ${o.spread ? 'checked' : ''}> ภาพละ 2 หน้า</label><label class="tog"><input type="checkbox" id="oFinger" ${o.finger ? 'checked' : ''}> ลบนิ้วอัตโนมัติ</label>
       <div class="seg" role="group" aria-label="โหมดภาพ">${[['bw', 'ขาวดำ'], ['color', 'สี'], ['raw', 'ภาพดิบ']].map(([k, t]) => `<button data-mode="${k}" aria-pressed="${o.mode === k}">${t}</button>`).join('')}</div></div>
     </div>
@@ -396,7 +441,27 @@ function viewBook(book) {
   const v = $('#view');
   v.ondragover = e => { if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault(); };
   v.ondrop = e => { const f = [...(e.dataTransfer?.files || [])]; if (f.length) { e.preventDefault(); addPhotos(book, f); toast(`กำลังเพิ่ม ${f.length} รูป`); } };
-  drawStat(book); refreshBusy(); drawPages(book);
+  drawStat(book); refreshBusy(); drawPages(book); drawEpHint(book);
+}
+function drawEpHint(book) {
+  const el = $('#epHint'); if (!el) return;
+  const all = epsOf(book), last = all[all.length - 1], prev = [...all].reverse().find(e => e.range);
+  const next = !last.pages.length || Date.now() - (last.ep.last || last.ep.at) > EP_GAP;
+  el.innerHTML = `<span class="small"><b>รูปที่เพิ่มต่อจากนี้ → ${next && last.pages.length ? `ตอน ${last.ep.n + 1} (ใหม่)` : `ตอน ${last.ep.n}`}</b>${prev ? ` · ครั้งก่อนถ่ายถึงหน้า ${prev.range[1]}` : ''}</span>
+    ${!next ? `<button class="btn sm ghost" id="epNew">${ic('plus')} เริ่มตอนใหม่</button>` : ''}`;
+  const b = $('#epNew'); if (b) b.onclick = async () => { const ep = newEpisode(book); ep.last = Date.now(); await saveBook(book); toast(`เริ่มตอน ${ep.n} แล้ว รูปต่อจากนี้จะอยู่ในตอนนี้`); drawPages(book); drawEpHint(book); };
+}
+async function epSheet(book, e) {
+  const r = await openSheet(`<h3>ตอน ${e.ep.n}</h3>
+    <p class="small mute" style="margin:0">ถ่ายเมื่อ${dayTh(e.ep.at)} · ${e.pages.length} หน้า</p>
+    <label class="f" for="epS">เริ่มที่หน้าไหนในเล่มจริง</label><input type="number" inputmode="numeric" min="1" id="epS" value="${e.ep.start ?? ''}" placeholder="${e.range ? e.range[0] + ' (อ่านจากเลขหน้าให้แล้ว)' : 'เช่น 40'}">
+    <label class="tog" style="margin-top:12px"><input type="checkbox" id="epR" ${e.ep.read ? 'checked' : ''}> อ่านตอนนี้จบแล้ว</label>
+    <div class="end" style="justify-content:space-between"><button class="btn" data-x="exp">${ic('share')} ส่งออกเฉพาะตอนนี้</button><span class="row"><button class="btn" data-x="0">ยกเลิก</button><button class="btn pri" data-x="1">บันทึก</button></span></div>`,
+    (s, done) => s.querySelectorAll('[data-x]').forEach(b => b.onclick = () => done(b.dataset.x === '0' ? null : { x: b.dataset.x, st: $('#epS').value.trim(), rd: $('#epR').checked })));
+  if (!r) return;
+  e.ep.start = r.st ? Math.max(1, parseInt(r.st, 10)) : null; e.ep.read = r.rd; await saveBook(book);
+  drawPages(book); drawEpHint(book);
+  if (r.x === 'exp') exportSheet(book, e.ep.id);
 }
 async function editBook(book) {
   const r = await openSheet(`<h3>ข้อมูลหนังสือ</h3>
@@ -437,8 +502,14 @@ async function drawPages(book) {
     <div class="tips"><div><b>พื้นสีเข้ม</b>วางบนโต๊ะหรือผ้าสีเข้ม จะหาขอบกระดาษได้แม่นขึ้น</div><div><b>แสงสว่างทั่วถึง</b>เลี่ยงเงามือและเงาโทรศัพท์ที่ทับหน้ากระดาษ</div><div><b>ถ่ายตรงจากด้านบน</b>ให้หนังสือเต็มภาพ และจับแค่ริมขอบกระดาษ</div></div></div>`;
     return;
   }
-  el.innerHTML = `<p class="small mute" style="margin:0 0 12px">แตะค้างที่หน้าแล้วลากเพื่อสลับลำดับ หรือลากรูปจากแอปรูปภาพมาวางที่นี่ได้</p><div class="pages">${ps.map((p, i) => `<button class="pg" data-p="${esc(p.id)}" aria-label="หน้า ${i + 1}">${p.chapter != null ? `<span class="rib">บทใหม่</span>` : ''}${w.has(p.id) ? `<span class="wn" title="${esc(w.get(p.id))}">!</span>` : ''}<div class="ppr"><img data-k="th:${esc(p.id)}" alt=""></div><span>${i + 1}${p.ocr ? '<i class="dot" aria-label="มีข้อความแล้ว"></i>' : ''}</span></button>`).join('')}</div>`;
+  const card = p => { const i = book.order.indexOf(p.id); return `<button class="pg" data-p="${esc(p.id)}" aria-label="หน้า ${i + 1}">${p.chapter != null ? `<span class="rib">บทใหม่</span>` : ''}${w.has(p.id) ? `<span class="wn" title="${esc(w.get(p.id))}">!</span>` : ''}<div class="ppr"><img data-k="th:${esc(p.id)}" alt=""></div><span>${i + 1}${p.ocr ? '<i class="dot" aria-label="มีข้อความแล้ว"></i>' : ''}</span></button>`; };
+  const eps = epsOf(book, true);
+  el.innerHTML = `<p class="small mute" style="margin:0 0 12px">แตะค้างที่หน้าแล้วลากเพื่อสลับลำดับ หรือลากรูปจากแอปรูปภาพมาวางที่นี่ได้</p>` + eps.map(e => `
+    ${e.gap ? `<div class="epgap">ข้ามหน้า ${e.gap[0]}–${e.gap[1]}</div>` : ''}
+    <section class="ep${e.ep.read ? ' read' : ''}"><button class="eph" data-ep="${esc(e.ep.id)}"><span class="epn">${e.ep.read ? ic('check') : e.ep.n}</span><span class="ept"><b>${esc(e.label)}</b><span class="small mute">${dayTh(e.ep.at)} · ${e.pages.length} หน้า${e.ep.read ? ' · อ่านแล้ว' : ''}${e.range ? '' : ' · แตะเพื่อใส่เลขหน้า'}</span></span></button>
+    <div class="pages">${e.pages.map(card).join('')}</div></section>`).join('');
   $$('.pg', el).forEach(b => b.onclick = () => { if (!noClick) go('#page-' + b.dataset.p); });
+  $$('.eph', el).forEach(b => b.onclick = () => { const e = eps.find(x => x.ep.id === b.dataset.ep); if (e) epSheet(book, e); });
   hydrate(el); enableReorder(el, book);
 }
 let noClick = false;
@@ -464,7 +535,7 @@ function enableReorder(el, book) {
     clearTimeout(t);
     if (drag) {
       const over = $('.pg.drop', el), id = drag.dataset.p; drag = null; noClick = true; setTimeout(() => noClick = false, 80);
-      if (over) { const to = book.order.indexOf(over.dataset.p); book.order.splice(book.order.indexOf(id), 1); book.order.splice(to, 0, id); await saveBook(book); toast(`ย้ายไปเป็นหน้า ${to + 1} แล้ว`); bumpCover(book); }
+      if (over) { const to = book.order.indexOf(over.dataset.p), mv = S.pages.get(id), tg = S.pages.get(over.dataset.p); if (mv && tg && mv.ep !== tg.ep) { mv.ep = tg.ep; await savePage(mv); } book.order.splice(book.order.indexOf(id), 1); book.order.splice(to, 0, id); await saveBook(book); toast(`ย้ายไปเป็นหน้า ${to + 1} แล้ว`); bumpCover(book); }
       drawPages(book); drawStat(book);
     }
     st = null;
@@ -676,14 +747,36 @@ const xmlEsc = esc;
 const fname = (b, ext) => ((b.title || 'หนังสือ').replace(/[^\p{L}\p{M}\p{N} ._-]/gu, '').trim().slice(0, 80) || 'หนังสือ') + '.' + ext;
 const paraList = t => (t || '').split(/\n\s*\n/).map(p => p.split('\n').map(l => l.trim()).filter(Boolean).reduce(joinTh, '')).filter(Boolean);
 const xhtml = (t, body, head = '') => `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="th" lang="th"><head><meta charset="UTF-8"/><title>${t}</title>${head}<link rel="stylesheet" type="text/css" href="style.css"/></head><body>${body}</body></html>`;
-function chaptersOf(book) {
-  const out = []; let c = null;
-  pagesOf(book).forEach((p, i) => {
-    if (p.chapter != null) { c = { title: (p.chapter || '').trim() || `บทที่ ${thNum(out.length + 1)}`, pages: [], start: i, marked: true }; out.push(c); }
-    else if (!c) { c = { title: 'เริ่มเรื่อง', pages: [], start: i, marked: false }; out.push(c); }
-    c.pages.push(p);
-  });
-  return out;
+/* sections for export: episodes, each split by chapter marks */
+function sectionsOf(book, epId) {
+  const all = epsOf(book, true), multi = all.length > 1;
+  const eps = epId ? all.filter(e => e.ep.id === epId) : all;
+  let chN = 0;
+  return { multi, eps: eps.map(e => {
+    const subs = []; let c = null;
+    e.pages.forEach(p => {
+      if (p.chapter != null) { chN++; c = { title: (p.chapter || '').trim() || `บทที่ ${thNum(chN)}`, pages: [], marked: true }; subs.push(c); }
+      else if (!c) { c = { title: multi ? e.label : 'เริ่มเรื่อง', pages: [], marked: false }; subs.push(c); }
+      c.pages.push(p);
+    });
+    return { ...e, subs };
+  }) };
+}
+const epEndNote = e => `จบตอน ${e.ep.n}` + (e.range ? ` · ตัดจากหน้า ${e.range[0]}–${e.range[1]} ของเล่มจริง` : '') + (e.nextStart ? ` · ตอนต่อไปเริ่มหน้า ${e.nextStart}` : '');
+async function dividerPage(book, e, W = 1000, H = 1400) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d');
+  x.fillStyle = '#f7f8fc'; x.fillRect(0, 0, W, H);
+  x.textAlign = 'center'; x.fillStyle = '#5d6b8a';
+  x.font = '500 30px "IBM Plex Mono","Noto Sans Thai",monospace';
+  if (e.gap) x.fillText(`— ข้ามหน้า ${e.gap[0]}–${e.gap[1]} —`, W / 2, H * .36);
+  x.fillStyle = '#2f5bea'; x.beginPath(); x.arc(W / 2, H * .44, 46, 0, 7); x.fill();
+  x.fillStyle = '#fff'; x.font = '700 48px "Chakra Petch",sans-serif'; x.fillText(String(e.ep.n), W / 2, H * .44 + 17);
+  x.fillStyle = '#14213d'; x.font = '700 64px "Chakra Petch","Noto Sans Thai",sans-serif'; x.fillText(`ตอน ${e.ep.n}`, W / 2, H * .53);
+  x.font = '500 38px "Noto Sans Thai",sans-serif'; x.fillStyle = '#5d6b8a';
+  x.fillText(e.range ? `หน้า ${e.range[0]}–${e.range[1]}` : `${e.pages.length} หน้า`, W / 2, H * .58);
+  x.font = '400 28px "Noto Sans Thai",sans-serif'; x.fillText(`ถ่ายเมื่อ ${new Date(e.ep.at).toLocaleDateString('th-TH', { day: 'numeric', month: 'long', year: 'numeric' })}`, W / 2, H * .63);
+  x.fillStyle = '#f24c28'; x.fillRect(W / 2 - 40, H * .67, 80, 6);
+  return new Promise(r => c.toBlob(r, 'image/jpeg', .9));
 }
 function opf(book, man, spine, fxl) {
   const mod = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
@@ -700,53 +793,69 @@ async function epubBase(book, coverBlob) {
   z.file('OEBPS/img/cover.jpg', coverBlob);
   return z;
 }
-async function buildTextEpub(book, opt, coverBlob) {
-  const z = await epubBase(book, coverBlob), chs = chaptersOf(book);
-  z.file('OEBPS/style.css', 'body{margin:0 5%;line-height:1.75}h2{font-size:1.4em;margin:1.2em 0 1em;text-align:center;line-height:1.4}p{text-indent:1.6em;margin:0 0 .45em}figure{margin:1em 0;text-align:center}figure img{max-width:100%;max-height:92vh}.cover{margin:0;padding:0;text-align:center}.cover img{max-width:100%;max-height:100vh}');
+async function buildTextEpub(book, opt, coverBlob, epId) {
+  const z = await epubBase(book, coverBlob), sec = sectionsOf(book, epId);
+  z.file('OEBPS/style.css', 'body{margin:0 5%;line-height:1.75}h2{font-size:1.4em;margin:1.2em 0 1em;text-align:center;line-height:1.4}h3{font-size:1.15em;margin:1.4em 0 .8em;text-align:center}p{text-indent:1.6em;margin:0 0 .45em}figure{margin:1em 0;text-align:center}figure img{max-width:100%;max-height:92vh}.cover{margin:0;padding:0;text-align:center}.cover img{max-width:100%;max-height:100vh}.gap,.when,.end{text-indent:0;text-align:center;color:#6b7590;font-size:.85em}.gap{margin:1.5em 0 .5em}.when{margin:-.6em 0 1.6em}.end{margin:2.4em 0 1em;padding-top:1em;border-top:1px solid #ccd3e2}');
   z.file('OEBPS/cover.xhtml', xhtml('ปก', `<div class="cover"><img src="img/cover.jpg" alt="${xmlEsc(book.title)}"/></div>`));
-  let man = '', spine = '', nav = '';
-  for (let ci = 0; ci < chs.length; ci++) {
-    const ch = chs[ci], n = ci + 1, items = [];
-    for (const p of ch.pages) {
-      const ps = p.asImage ? [] : paraList(p.text);
-      if (p.asImage || !ps.length) {
-        const k = book.order.indexOf(p.id) + 1; z.file(`OEBPS/img/p${k}.jpg`, await getBlob('out:' + p.id));
-        man += `<item id="i${k}" href="img/p${k}.jpg" media-type="image/jpeg"/>`; items.push({ img: k }); continue;
+  let man = '', spine = '', nav = '', n = 0, imgN = 0;
+  for (const e of sec.eps) {
+    let sub = '';
+    for (let si = 0; si < e.subs.length; si++) {
+      const ch = e.subs[si], items = []; n++;
+      for (const p of ch.pages) {
+        const ps = p.asImage ? [] : paraList(p.text);
+        if (p.asImage || !ps.length) { const k = ++imgN; z.file(`OEBPS/img/p${k}.jpg`, await getBlob('out:' + p.id)); man += `<item id="i${k}" href="img/p${k}.jpg" media-type="image/jpeg"/>`; items.push({ img: k }); continue; }
+        ps.forEach((t, j) => { const last = items[items.length - 1]; if (j === 0 && opt.join && last && last.p != null) last.p = joinTh(last.p, t); else items.push({ p: t }); });
       }
-      ps.forEach((s, j) => {
-        const last = items[items.length - 1];
-        if (j === 0 && opt.join && last && last.p != null) last.p = joinTh(last.p, s); else items.push({ p: s });
-      });
+      let head = '';
+      if (si === 0 && sec.multi) head = (e.gap ? `<p class="gap">— ข้ามหน้า ${e.gap[0]}–${e.gap[1]} —</p>` : '') + `<h2>${xmlEsc(e.label)}</h2><p class="when">ถ่ายเมื่อ ${xmlEsc(new Date(e.ep.at).toLocaleDateString('th-TH', { day: 'numeric', month: 'long', year: 'numeric' }))}</p>`;
+      if (ch.marked) head += sec.multi ? `<h3>${xmlEsc(ch.title)}</h3>` : `<h2>${xmlEsc(ch.title)}</h2>`;
+      else if (!sec.multi && e.subs.length > 1) head += `<h2>${xmlEsc(ch.title)}</h2>`;
+      const tail = sec.multi && si === e.subs.length - 1 ? `<p class="end">${xmlEsc(epEndNote(e))}</p>` : '';
+      const body = head + items.map(it => it.img ? `<figure><img src="img/p${it.img}.jpg" alt="หน้า"/></figure>` : `<p>${xmlEsc(it.p)}</p>`).join('') + tail;
+      z.file(`OEBPS/c${n}.xhtml`, xhtml(xmlEsc(ch.title), body));
+      man += `<item id="c${n}" href="c${n}.xhtml" media-type="application/xhtml+xml"/>`; spine += `<itemref idref="c${n}"/>`;
+      if (sec.multi) { if (si === 0) nav += `<li><a href="c${n}.xhtml">${xmlEsc(e.label)}</a>`; if (ch.marked) sub += `<li><a href="c${n}.xhtml">${xmlEsc(ch.title)}</a></li>`; }
+      else nav += `<li><a href="c${n}.xhtml">${xmlEsc(ch.title)}</a></li>`;
     }
-    const body = (ch.marked || chs.length > 1 ? `<h2>${xmlEsc(ch.title)}</h2>` : '') +
-      items.map(it => it.img ? `<figure><img src="img/p${it.img}.jpg" alt="หน้า ${it.img}"/></figure>` : `<p>${xmlEsc(it.p)}</p>`).join('');
-    z.file(`OEBPS/c${n}.xhtml`, xhtml(xmlEsc(ch.title), body));
-    man += `<item id="c${n}" href="c${n}.xhtml" media-type="application/xhtml+xml"/>`; spine += `<itemref idref="c${n}"/>`;
-    nav += `<li><a href="c${n}.xhtml">${xmlEsc(ch.title)}</a></li>`;
+    if (sec.multi) nav += (sub ? `<ol>${sub}</ol>` : '') + '</li>';
   }
   z.file('OEBPS/nav.xhtml', xhtml('สารบัญ', `<nav epub:type="toc"><h2>สารบัญ</h2><ol>${nav}</ol></nav>`));
-  z.file('OEBPS/content.opf', opf(book, man, spine, false));
+  z.file('OEBPS/content.opf', opf(epMeta(book, epId), man, spine, false));
   return z.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
 }
-async function buildImageEpub(book, coverBlob) {
-  const z = await epubBase(book, coverBlob), ps = pagesOf(book), chs = chaptersOf(book);
+const epMeta = (book, epId) => { if (!epId) return book; const e = (book.eps || []).find(x => x.id === epId); return { ...book, uuid: book.uuid + '-' + epId, title: `${book.title || 'หนังสือ'} · ตอน ${e ? e.n : ''}` }; };
+async function pageSeq(book, epId) {
+  const sec = sectionsOf(book, epId), seq = [];
+  for (const e of sec.eps) {
+    if (sec.multi) seq.push({ blob: await dividerPage(book, e), w: 1000, h: 1400, nav: e.label });
+    e.subs.forEach((ch, si) => ch.pages.forEach((p, i) => seq.push({ page: p, w: p.w || 1000, h: p.h || 1400, nav: !sec.multi && i === 0 ? ch.title : sec.multi && ch.marked && i === 0 ? ch.title : null, sub: sec.multi })));
+  }
+  return seq;
+}
+async function buildImageEpub(book, coverBlob, epId) {
+  const z = await epubBase(book, coverBlob), seq = await pageSeq(book, epId);
   z.file('OEBPS/style.css', 'html,body{margin:0;padding:0}img{display:block}');
   const cb = await createImageBitmap(coverBlob);
   z.file('OEBPS/cover.xhtml', xhtml('ปก', `<img src="img/cover.jpg" width="${cb.width}" height="${cb.height}" alt=""/>`, `<meta name="viewport" content="width=${cb.width}, height=${cb.height}"/>`));
-  let man = '', spine = '';
-  for (let i = 0; i < ps.length; i++) {
-    const p = ps[i], k = i + 1, W = p.w || 1000, H = p.h || 1400;
-    z.file(`OEBPS/img/p${k}.jpg`, await getBlob('out:' + p.id));
-    z.file(`OEBPS/p${k}.xhtml`, xhtml(`หน้า ${k}`, `<img src="img/p${k}.jpg" width="${W}" height="${H}" alt="หน้า ${k}"/>`, `<meta name="viewport" content="width=${W}, height=${H}"/>`));
+  let man = '', spine = '', nav = '', open = false;
+  for (let i = 0; i < seq.length; i++) {
+    const q = seq[i], k = i + 1;
+    z.file(`OEBPS/img/p${k}.jpg`, q.blob || await getBlob('out:' + q.page.id));
+    z.file(`OEBPS/p${k}.xhtml`, xhtml(`หน้า ${k}`, `<img src="img/p${k}.jpg" width="${q.w}" height="${q.h}" alt=""/>`, `<meta name="viewport" content="width=${q.w}, height=${q.h}"/>`));
     man += `<item id="i${k}" href="img/p${k}.jpg" media-type="image/jpeg"/><item id="p${k}" href="p${k}.xhtml" media-type="application/xhtml+xml"/>`;
     spine += `<itemref idref="p${k}"/>`;
+    if (q.nav && q.blob) { nav += (open ? '</ol></li>' : '') + `<li><a href="p${k}.xhtml">${xmlEsc(q.nav)}</a><ol>`; open = true; }
+    else if (q.nav) nav += `<li><a href="p${k}.xhtml">${xmlEsc(q.nav)}</a></li>`;
   }
-  const nav = chs.map(c => `<li><a href="p${c.start + 1}.xhtml">${xmlEsc(c.title)}</a></li>`).join('');
+  if (open) nav += '</ol></li>';
+  nav = nav.replace(/<ol><\/ol>/g, '');
+  if (!nav) nav = '<li><a href="p1.xhtml">เริ่มอ่าน</a></li>';
   z.file('OEBPS/nav.xhtml', xhtml('สารบัญ', `<nav epub:type="toc"><h2>สารบัญ</h2><ol>${nav}</ol></nav>`));
-  z.file('OEBPS/content.opf', opf(book, man, spine, true));
+  z.file('OEBPS/content.opf', opf(epMeta(book, epId), man, spine, true));
   return z.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
 }
-async function buildPdf(book, coverBlob) {
+async function buildPdf(book, coverBlob, epId) {
   await loadScript(LIB.jspdf);
   const { jsPDF } = window.jspdf; let doc = null;
   const add = async (blob, w, h) => {
@@ -755,21 +864,27 @@ async function buildPdf(book, coverBlob) {
     doc.addImage(new Uint8Array(await blob.arrayBuffer()), 'JPEG', 0, 0, w, h);
   };
   const cb = await createImageBitmap(coverBlob); await add(coverBlob, cb.width, cb.height);
-  for (const p of pagesOf(book)) await add(await getBlob('out:' + p.id), p.w || 1000, p.h || 1400);
+  for (const q of await pageSeq(book, epId)) await add(q.blob || await getBlob('out:' + q.page.id), q.w, q.h);
   doc.setProperties({ title: book.title || '', author: book.author || '' });
   return doc.output('blob');
 }
-async function exportSheet(book) {
-  const ps = pagesOf(book);
-  if (!ps.length) return toast('เพิ่มหน้าก่อนนะ แล้วค่อยรวมเล่ม');
+async function exportSheet(book, onlyEp) {
+  if (!pagesOf(book).length) return toast('เพิ่มหน้าก่อนนะ แล้วค่อยรวมเล่ม');
+  const eps = epsOf(book, true), multi = eps.length > 1;
+  let scope = onlyEp || null;
+  const psOf = () => scope ? pagesOf(book).filter(p => p.ep === scope) : pagesOf(book);
+  let ps = psOf();
   const read = ps.filter(p => p.ocr || p.asImage).length;
   let kind = read === ps.length ? 'text' : 'image';
+  const lastEp = eps[eps.length - 1];
   const cv = await coverUrl(book);
   const C = (k, icn, t, d) => `<button class="choice" data-k="${k}" aria-pressed="${kind === k}"><span class="ic">${ic(icn)}</span><span><b>${t}</b><span class="small mute">${d}</span></span></button>`;
   openSheet(`<h3>รวมเล่ม “${esc(book.title)}”</h3>
   <div class="coverrow"><img id="cvPrev" src="${cv}" alt="ปกหนังสือ"><div class="side" style="gap:8px"><b>หน้าปก</b>
   <div class="seg"><button data-cv="auto" aria-pressed="${book.cover !== 'page'}">ปกน่ารัก</button><button data-cv="page" aria-pressed="${book.cover === 'page'}">ใช้หน้าแรก</button></div>
   <button class="btn sm ghost" id="shuf" ${book.cover === 'page' ? 'hidden' : ''}>สุ่มสีปกใหม่</button></div></div>
+  ${multi ? `<div style="margin:4px 0 14px"><b style="display:block;margin-bottom:8px">ส่งออกส่วนไหน</b><div class="seg"><button data-sc="" aria-pressed="${!scope}">ทั้งเล่ม · ${eps.length} ตอน</button><button data-sc="${esc(onlyEp || lastEp.ep.id)}" aria-pressed="${!!scope}">${esc(scope ? 'ตอน ' + eps.find(e => e.ep.id === scope).ep.n : 'ตอนล่าสุด (' + lastEp.ep.n + ')')}</button></div>
+  <p class="small mute" style="margin:8px 0 0" id="scNote">${scope ? 'ได้ไฟล์เล็กแยกของตอนนี้ ชื่อไฟล์ลงท้ายด้วยเลขตอน' : 'ทุกตอนอยู่ในไฟล์เดียว มีสารบัญแยกตอนและป้ายบอกหน้าที่ข้าม ส่งซ้ำแล้วเลือกแทนที่ไฟล์เดิมใน Books'}</p></div>` : ''}
   <div class="choices">
   ${C('text', 'book', 'อีบุ๊กแบบข้อความ', `ขยายตัวอักษรได้ เปลี่ยนฟอนต์และธีมกลางคืนได้ · อ่านข้อความแล้ว ${read}/${ps.length} หน้า${read < ps.length ? ' หน้าที่ยังไม่อ่านจะใส่เป็นรูป' : ''}`)}
   ${C('image', 'photo', 'อีบุ๊กแบบรูปหน้ากระดาษ', 'เหมือนเล่มจริงทุกหน้า ไม่มีคำผิด แต่ขยายตัวอักษรไม่ได้')}
@@ -782,13 +897,15 @@ async function exportSheet(book) {
     $$('[data-cv]', s).forEach(b => b.onclick = async () => { book.cover = b.dataset.cv; $$('[data-cv]', s).forEach(x => x.setAttribute('aria-pressed', x === b)); $('#shuf').hidden = book.cover === 'page'; await saveBook(book); refreshCv(); });
     $('#shuf').onclick = async () => { book.palette = ((book.palette ?? 0) + 1) % PALS.length; await saveBook(book); refreshCv(); };
     s.querySelector('[data-x]').onclick = () => done();
+    $$('[data-sc]', s).forEach(b => b.onclick = () => { scope = b.dataset.sc || null; $$('[data-sc]', s).forEach(x => x.setAttribute('aria-pressed', x === b)); $('#scNote').textContent = scope ? 'ได้ไฟล์เล็กแยกของตอนนี้ ชื่อไฟล์ลงท้ายด้วยเลขตอน' : 'ทุกตอนอยู่ในไฟล์เดียว มีสารบัญแยกตอนและป้ายบอกหน้าที่ข้าม ส่งซ้ำแล้วเลือกแทนที่ไฟล์เดิมใน Books'; });
     $('#mk').onclick = async () => {
       lsSet('join', $('#join').checked);
       $('#sheet').innerHTML = `<div class="done">${mascot('work', 'bob')}<h3>กำลังปลดมวล…</h3><p class="mute">หนังสือหนาอาจใช้เวลาสักครู่</p></div>`;
       try {
         const cover = await makeCover(book, 1200);
-        const blob = kind === 'text' ? await buildTextEpub(book, { join: lsGet('join', true) }, cover) : kind === 'image' ? await buildImageEpub(book, cover) : await buildPdf(book, cover);
-        const file = new File([blob], fname(book, kind === 'pdf' ? 'pdf' : 'epub'), { type: kind === 'pdf' ? 'application/pdf' : 'application/epub+zip' });
+        const blob = kind === 'text' ? await buildTextEpub(book, { join: lsGet('join', true) }, cover, scope) : kind === 'image' ? await buildImageEpub(book, cover, scope) : await buildPdf(book, cover, scope);
+        const se = scope && eps.find(e => e.ep.id === scope), nm = fname(book, kind === 'pdf' ? 'pdf' : 'epub').replace(/(\.\w+)$/, se ? ` - ตอน ${se.ep.n}$1` : '$1');
+        const file = new File([blob], nm, { type: kind === 'pdf' ? 'application/pdf' : 'application/epub+zip' });
         $('#sheet').innerHTML = `<div class="done">${mascot('happy', 'bob')}<h3>ไร้น้ำหนักแล้ว!</h3><p class="mute">${esc(file.name)} · ${(file.size / 1048576).toFixed(1)} MB</p>
           <div class="end" style="justify-content:center"><button class="btn" id="dl">${ic('dl')} บันทึกลงไฟล์</button><button class="btn pri" id="sh">${ic('share')} ส่งไปแอปหนังสือ</button></div>
           <p class="small mute">กด “ส่งไปแอปหนังสือ” แล้วเลือกแอป Books (หนังสือ) จากเมนูแชร์</p><button class="btn ghost" id="cl">ปิด</button></div>`;

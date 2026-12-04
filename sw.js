@@ -1,5 +1,5 @@
 /* Unmass service worker: keeps the app and its helpers available offline. */
-const V = 'unmass-v2';
+const V = 'unmass-v6';
 const SHELL = ['./', 'index.html', 'app.js', 'proc.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'mas-read.webp', 'mas-calm.webp', 'mas-happy.webp', 'mas-huh.webp'];
 const CDN = ['cdnjs.cloudflare.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
