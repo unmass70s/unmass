@@ -421,9 +421,9 @@ function viewBook(book) {
   const o = book.opts;
   view(`<div class="addbar">
     <div class="card addcard">
-      <div class="row"><label class="btn pri" for="fAlbum">${ic('img')} เลือกรูปจากอัลบั้ม</label><input id="fAlbum" type="file" accept="image/*" multiple hidden>
-      <label class="btn" for="fCam">${ic('cam')} ถ่ายรูป</label><input id="fCam" type="file" accept="image/*" capture="environment" hidden>
-      <button class="btn" id="camAuto">${ic('auto')} ถ่ายต่อเนื่อง</button></div>
+      <div class="row"><button class="btn pri" id="camAuto">${ic('cam')} สแกนด้วยกล้อง</button>
+      <label class="btn" for="fAlbum">${ic('img')} เลือกรูปจากอัลบั้ม</label><input id="fAlbum" type="file" accept="image/*" multiple hidden>
+      <input id="fCam" type="file" accept="image/*" capture="environment" hidden></div>
       <div class="row ephint" id="epHint"></div>
       <div class="row"><label class="tog"><input type="checkbox" id="oSpread" ${o.spread ? 'checked' : ''}> ภาพละ 2 หน้า</label><label class="tog"><input type="checkbox" id="oFinger" ${o.finger ? 'checked' : ''}> ลบนิ้วอัตโนมัติ</label>
       <div class="seg" role="group" aria-label="โหมดภาพ">${[['bw', 'ขาวดำ'], ['color', 'สี'], ['raw', 'ภาพดิบ']].map(([k, t]) => `<button data-mode="${k}" aria-pressed="${o.mode === k}">${t}</button>`).join('')}</div></div>
@@ -935,36 +935,91 @@ async function openCamera(book) {
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }, audio: false }); }
   catch (e) { return toast('เปิดกล้องไม่ได้ ลองอนุญาตกล้องใน Safari หรือใช้ปุ่ม “ถ่ายรูป” แทน'); }
-  const el = $('#cam'); el.hidden = false;
-  el.innerHTML = `<video playsinline muted autoplay></video><div class="guide" aria-hidden="true"></div>
-  <div class="bar"><span class="msg">${mascot('read')}<span id="cMsg">พร้อมแล้ว พลิกหน้าได้เลย</span></span><img class="last" id="cLast" alt="" hidden><span id="cN">0 ภาพ</span>
-  <button class="btn" id="cSnap" style="background:#fff7ef;color:#3b2418">${ic('cam')} ถ่ายเลย</button><button class="btn pri" id="cDone">เสร็จแล้ว</button></div>`;
-  const v = $('video', el); v.srcObject = stream; try { await v.play(); } catch (e) {}
+  if (!window.UnmassProc) { try { await loadScript('proc.js'); } catch (e) {} }
+  const o = book.opts, el = $('#cam'); el.hidden = false;
+  let auto = lsGet('camAuto', true);
+  el.innerHTML = `<div class="ctop"><button class="iconbtn" id="cX" aria-label="ปิดกล้อง">${ic('back')}</button><span class="ctitle"><span class="mission">${esc(missionNo(book))}</span>${esc(book.title)}</span>
+    <button class="cpill" id="cAuto" aria-pressed="${auto}"><i></i>ถ่ายอัตโนมัติ</button></div>
+  <div class="stage"><video playsinline muted autoplay></video><canvas id="cOv"></canvas>
+    <div class="cmsg" id="cMsg">กำลังเปิดกล้อง…</div><button class="cpill cpause" id="cPause">พักไว้ก่อน</button></div>
+  <div class="cbot"><div class="seg cseg" role="group" aria-label="จำนวนหน้าต่อภาพ"><button data-sp="0" aria-pressed="${!o.spread}">1 หน้า</button><button data-sp="1" aria-pressed="${!!o.spread}">2 หน้า</button></div>
+    <div class="crow"><span class="cside"><span class="small" id="cHint"></span></span><button class="shutter" id="cSnap" aria-label="ถ่ายเลย"><i></i></button>
+    <span class="cside" style="justify-content:flex-end"><button class="cdone" id="cDone"><span class="cth"><img id="cLast" alt="" hidden><b id="cN" hidden>0</b></span>เสร็จ</button></span></div></div>`;
+  const v = $('video', el), ov = $('#cOv'), oc = ov.getContext('2d');
+  v.srcObject = stream; try { await v.play(); } catch (e) {}
+  let wake = null; try { wake = await navigator.wakeLock?.request('screen'); } catch (e) {}
   CAM = { stream, n: 0, t: null };
-  const c = mk(96, 72), x = c.getContext('2d', { willReadFrequently: true });
-  let prev = null, moving = false, still = 0, lastShot = 0;
-  const msg = m => { const e = $('#cMsg'); if (e) e.textContent = m; };
-  async function snap() {
-    if (!v.videoWidth) return; lastShot = Date.now();
+  const mc = mk(96, 72), mx = mc.getContext('2d', { willReadFrequently: true }), fc = mk(320, 240), fx = fc.getContext('2d');
+  let prev = null, still = 0, armed = true, lastShot = 0, paused = false, sm = null, state = '', savedAt = 0, ready = 0;
+  const msg = m => { const e = $('#cMsg'); if (e && e.textContent !== m) e.textContent = m; };
+  const hint = () => { $('#cHint').textContent = auto ? (o.spread ? 'กางหนังสือ ถือนิ่งๆ แล้วแอปจะถ่ายเอง' : 'ถือนิ่งๆ แล้วแอปจะถ่ายเอง') : 'แตะปุ่มกลมเพื่อถ่าย'; };
+  hint();
+  const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+  function draw() {
+    const dpr = devicePixelRatio || 1, cw = ov.clientWidth, ch = ov.clientHeight;
+    if (ov.width !== Math.round(cw * dpr) || ov.height !== Math.round(ch * dpr)) { ov.width = Math.round(cw * dpr); ov.height = Math.round(ch * dpr); }
+    oc.setTransform(dpr, 0, 0, dpr, 0, 0); oc.clearRect(0, 0, cw, ch);
+    if (!sm || !v.videoWidth) return;
+    const s = Math.min(cw / v.videoWidth, ch / v.videoHeight), ox = (cw - v.videoWidth * s) / 2, oy = (ch - v.videoHeight * s) / 2;
+    const P = p => [ox + p.x * v.videoWidth * s, oy + p.y * v.videoHeight * s];
+    const good = state === 'hold' || state === 'saved', gold = state === 'hold' && ready > 0;
+    oc.lineWidth = 3; oc.lineJoin = 'round';
+    sm.forEach((q, i) => {
+      const [ax, ay] = P(q.tl), [mx2, my] = P(q.tm), [bx, by] = P(q.tr), [cx, cy] = P(q.br), [nx, ny] = P(q.bm), [dx, dy] = P(q.bl);
+      oc.beginPath(); oc.moveTo(ax, ay); oc.quadraticCurveTo(2 * mx2 - (ax + bx) / 2, 2 * my - (ay + by) / 2, bx, by); oc.lineTo(cx, cy);
+      oc.quadraticCurveTo(2 * nx - (cx + dx) / 2, 2 * ny - (cy + dy) / 2, dx, dy); oc.closePath();
+      oc.fillStyle = state === 'saved' ? 'rgba(255,197,77,.16)' : good ? 'rgba(122,162,255,.22)' : 'rgba(122,162,255,.08)'; oc.fill();
+      oc.strokeStyle = gold ? '#ffc54d' : good ? '#7aa2ff' : 'rgba(170,190,255,.55)'; oc.setLineDash(good ? [] : [8, 6]); oc.stroke(); oc.setLineDash([]);
+      if (sm.length > 1) { const cxm = (ax + bx + cx + dx) / 4, cym = ay + (dy - ay) * .72; oc.fillStyle = 'rgba(255,255,255,.85)'; oc.font = `600 ${Math.round(Math.min(cw, ch) * .09)}px "Chakra Petch",sans-serif`; oc.textAlign = 'center'; oc.textBaseline = 'middle'; oc.fillText(String(i + 1), cxm, cym); }
+    });
+    if (sm.length > 1) { const [ax, ay] = P(sm[0].tr), [bx, by] = P(sm[0].br); oc.strokeStyle = 'rgba(255,255,255,.75)'; oc.lineWidth = 2; oc.setLineDash([10, 8]); oc.beginPath(); oc.moveTo(ax, ay); oc.lineTo(bx, by); oc.stroke(); oc.setLineDash([]); }
+    if (gold) { // countdown ring
+      const [ax, ay] = P(sm[0].tl), [cx, cy] = P(sm[sm.length - 1].br), r = 22, x = (ax + cx) / 2, y = (ay + cy) / 2 + (sm.length > 1 ? Math.min(cw, ch) * .12 : 0);
+      oc.strokeStyle = '#ffc54d'; oc.lineWidth = 5; oc.beginPath(); oc.arc(x, y, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ready); oc.stroke();
+    }
+  }
+  async function snap(why) {
+    if (!v.videoWidth || Date.now() - lastShot < 700) return; lastShot = Date.now(); armed = false; still = 0; ready = 0;
     const s = mk(v.videoWidth, v.videoHeight); s.getContext('2d').drawImage(v, 0, 0);
     const b = await toBlob(s, .92); const f = $('#flash'); f.style.opacity = .85; setTimeout(() => f.style.opacity = 0, 110);
     if (navigator.vibrate) navigator.vibrate(30);
-    CAM.n++; $('#cN').textContent = CAM.n + ' ภาพ'; const l = $('#cLast'); l.hidden = false; l.src = URL.createObjectURL(b);
-    msg('ถ่ายแล้ว พลิกหน้าถัดไปได้เลย'); addPhotos(book, [b]);
+    CAM.n++; const n = $('#cN'); n.hidden = false; n.textContent = CAM.n; const l = $('#cLast'); l.hidden = false; l.src = URL.createObjectURL(b);
+    state = 'saved'; savedAt = Date.now(); msg(o.spread ? 'บันทึกแล้ว · พลิกหน้าต่อ' : 'บันทึกแล้ว · หน้าถัดไปได้เลย');
+    addPhotos(book, [b]);
   }
-  CAM.t = setInterval(() => {
-    if (!v.videoWidth) return;
-    x.drawImage(v, 0, 0, 96, 72); const d = x.getImageData(0, 0, 96, 72).data, g = new Uint8Array(96 * 72);
+  function tick() {
+    if (!v.videoWidth || !CAM) return;
+    mx.drawImage(v, 0, 0, 96, 72); const d = mx.getImageData(0, 0, 96, 72).data, g = new Uint8Array(96 * 72);
     for (let i = 0; i < g.length; i++) g[i] = d[i * 4 + 1];
-    if (prev) {
-      let s = 0; for (let i = 0; i < g.length; i++) s += Math.abs(g[i] - prev[i]); const m = s / g.length;
-      if (m > 8) { moving = true; still = 0; msg('กำลังพลิกหน้า…'); }
-      else if (moving && m < 2.5) { still += 150; msg('นิ่งแล้ว รอแป๊บนึง…'); if (still >= 900 && Date.now() - lastShot > 1200) { moving = false; still = 0; snap(); } }
-    }
-    prev = g;
-  }, 150);
-  $('#cSnap').onclick = snap;
-  $('#cDone').onclick = () => { clearInterval(CAM.t); stream.getTracks().forEach(t => t.stop()); el.hidden = true; el.innerHTML = ''; CAM = null; };
+    let m = 0; if (prev) { for (let i = 0; i < g.length; i++) m += Math.abs(g[i] - prev[i]); m /= g.length; } prev = g;
+    const fh = Math.round(320 * v.videoHeight / v.videoWidth); if (fc.height !== fh) fc.height = fh;
+    fx.drawImage(v, 0, 0, 320, fh);
+    let r = null; try { r = window.UnmassProc && window.UnmassProc.live({ src: fc, spread: o.spread }); } catch (e) {}
+    const found = r && r.found && r.contrast > 35;
+    if (found) {
+      if (!sm || sm.length !== r.sets.length) sm = r.sets; else sm = sm.map((q, i) => Object.fromEntries(Object.keys(q).map(k => [k, lerp(q[k], r.sets[i][k], .45)])));
+    } else if (sm && !found) sm = null;
+    if (m > 7) armed = true;
+    if (state === 'saved' && Date.now() - savedAt < 1300) { draw(); return; }
+    if (paused) { state = 'pause'; msg('พักไว้ก่อน · แตะ “ถ่ายต่อ” เมื่อพร้อม'); still = 0; ready = 0; draw(); return; }
+    if (!found) { armed = true; state = 'none'; still = 0; ready = 0; msg(o.spread ? 'ส่องให้เห็นหนังสือทั้งสองหน้า' : 'ส่องให้เห็นหน้ากระดาษทั้งหน้า'); draw(); return; }
+    const [b0, b1, b2, b3] = r.box, area = (b2 - b0) * (b3 - b1), e = .012;
+    if (b0 < e || b1 < e || b2 > 1 - e || b3 > 1 - e) { state = 'edge'; still = 0; ready = 0; msg(o.spread ? 'ถอยออกอีกนิด ให้เห็นทั้งเล่ม' : 'ถอยออกอีกนิด ให้เห็นทั้งหน้า'); draw(); return; }
+    if (area < .22) { state = 'far'; still = 0; ready = 0; msg('เข้าใกล้อีกนิด'); draw(); return; }
+    state = 'hold';
+    if (!armed) { msg(o.spread ? 'พลิกหน้าต่อได้เลย' : 'เปลี่ยนหน้าต่อได้เลย'); ready = 0; draw(); return; }
+    if (m > 3) { still = 0; ready = 0; msg('ถือนิ่งๆ…'); }
+    else { still += 160; ready = auto ? Math.min(1, still / 800) : 0; msg(auto ? 'ถือนิ่งๆ…' : 'เจอหน้าแล้ว แตะปุ่มกลมเพื่อถ่าย'); if (auto && still >= 800) snap('auto'); }
+    draw();
+  }
+  CAM.t = setInterval(tick, 160);
+  const ro = new ResizeObserver(draw); ro.observe(ov);
+  $('#cSnap').onclick = () => snap('tap');
+  $('#cAuto').onclick = e => { auto = !auto; lsSet('camAuto', auto); e.currentTarget.setAttribute('aria-pressed', auto); hint(); };
+  $('#cPause').onclick = e => { paused = !paused; e.currentTarget.textContent = paused ? 'ถ่ายต่อ' : 'พักไว้ก่อน'; e.currentTarget.classList.toggle('on', paused); };
+  $$('[data-sp]', el).forEach(b => b.onclick = () => { o.spread = b.dataset.sp === '1'; $$('[data-sp]', el).forEach(x => x.setAttribute('aria-pressed', x === b)); sm = null; saveBook(book); hint(); const t = $('#oSpread'); if (t) t.checked = o.spread; });
+  const close = () => { clearInterval(CAM.t); ro.disconnect(); try { wake && wake.release(); } catch (e) {} stream.getTracks().forEach(t => t.stop()); el.hidden = true; el.innerHTML = ''; CAM = null; };
+  $('#cDone').onclick = close; $('#cX').onclick = close;
 }
 
 /* ---------- keyboard (iPad with keyboard) ---------- */
