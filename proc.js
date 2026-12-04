@@ -1,0 +1,222 @@
+/* Unmass image processing: runs in a Web Worker (or on the page as a fallback). */
+(function () {
+  const inWorker = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
+  const hasOff = typeof OffscreenCanvas !== 'undefined';
+  const mk = (w, h) => {
+    if (hasOff) return new OffscreenCanvas(w, h);
+    const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+  };
+  const enc = (c, q = 0.88) => c.convertToBlob ? c.convertToBlob({ type: 'image/jpeg', quality: q })
+    : new Promise(r => c.toBlob(r, 'image/jpeg', q));
+  const ctx = c => c.getContext('2d', { willReadFrequently: true });
+  const ctl = (a, m, b) => ({ x: 2 * m.x - (a.x + b.x) / 2, y: 2 * m.y - (a.y + b.y) / 2 });
+  const bz = (a, c, b, t) => { const s = 1 - t; return { x: s * s * a.x + 2 * s * t * c.x + t * t * b.x, y: s * s * a.y + 2 * s * t * c.y + t * t * b.y }; };
+  const K = ['tl', 'tm', 'tr', 'br', 'bm', 'bl'];
+
+  let cache = { id: null, v: null };
+  async function pixels(id, blob) {
+    if (cache.id === id) return cache.v;
+    const bm = await createImageBitmap(blob);
+    const c = mk(bm.width, bm.height), x = ctx(c);
+    x.drawImage(bm, 0, 0); if (bm.close) bm.close();
+    cache = { id, v: { w: c.width, h: c.height, d: x.getImageData(0, 0, c.width, c.height).data } };
+    return cache.v;
+  }
+
+  /* least-squares quadratic with one round of outlier rejection; x normalised to 0..1 */
+  function fitQ(xs, ys) {
+    const solve = (X, Y) => {
+      let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+      for (let i = 0; i < X.length; i++) { const x = X[i], y = Y[i], x2 = x * x; s0++; s1 += x; s2 += x2; s3 += x2 * x; s4 += x2 * x2; t0 += y; t1 += x * y; t2 += x2 * y; }
+      const M = [[s4, s3, s2], [s3, s2, s1], [s2, s1, s0]], T = [t2, t1, t0];
+      const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+      const D = det(M); if (Math.abs(D) < 1e-9) return null;
+      return [0, 1, 2].map(j => det(M.map((row, i) => row.map((v, k) => k === j ? T[i] : v))) / D);
+    };
+    let c = solve(xs, ys);
+    const f = (c, x) => c[0] * x * x + c[1] * x + c[2];
+    if (c) {
+      const res = xs.map((x, i) => Math.abs(ys[i] - f(c, x)));
+      const med = [...res].sort((a, b) => a - b)[res.length >> 1];
+      const keep = xs.map((_, i) => res[i] <= Math.max(3, 2.5 * med));
+      const X = xs.filter((_, i) => keep[i]), Y = ys.filter((_, i) => keep[i]);
+      if (X.length >= 5) c = solve(X, Y) || c;
+    }
+    if (!c) { const m = ys.reduce((a, b) => a + b, 0) / ys.length; c = [0, 0, m]; }
+    return x => f(c, x);
+  }
+
+  function detect(src, spread) {
+    const w = 320, h = Math.max(24, Math.round(src.height * w / src.width));
+    const c = mk(w, h), x = ctx(c); x.drawImage(src, 0, 0, w, h);
+    const d = x.getImageData(0, 0, w, h).data, g = new Uint8Array(w * h), hist = new Array(256).fill(0);
+    for (let i = 0; i < w * h; i++) { const v = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10 | 0; g[i] = v; hist[v]++; }
+    let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+    let sB = 0, wB = 0, best = 0, t = 128;
+    for (let i = 0; i < 256; i++) { wB += hist[i]; if (!wB) continue; const wF = w * h - wB; if (!wF) break; sB += i * hist[i]; const v = wB * wF * (sB / wB - (sum - sB) / wF) ** 2; if (v > best) { best = v; t = i; } }
+    const skin = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) { const r = d[i * 4], gg = d[i * 4 + 1], b = d[i * 4 + 2]; if (r > 85 && r > gg && r > b && r - Math.min(gg, b) > 28 && r - gg > 15) skin[i] = 1; }
+    const B = i => g[i] > t && !skin[i] ? 1 : 0;
+    const rowF = y => { let n = 0; for (let i = 0; i < w; i++) n += B(y * w + i); return n / w; };
+    let y0 = 0; while (y0 < h - 1 && rowF(y0) < 0.25) y0++;
+    let y1 = h - 1; while (y1 > y0 && rowF(y1) < 0.25) y1--;
+    const colF = X => { let n = 0; for (let y = y0; y <= y1; y++) n += B(y * w + X); return n / (y1 - y0 + 1); };
+    let x0 = 0; while (x0 < w - 1 && colF(x0) < 0.3) x0++;
+    let x1 = w - 1; while (x1 > x0 && colF(x1) < 0.3) x1--;
+    if (x1 - x0 < w * 0.2 || y1 - y0 < h * 0.2) { x0 = Math.round(w * 0.04); x1 = Math.round(w * 0.96); y0 = Math.round(h * 0.04); y1 = Math.round(h * 0.96); }
+    let ranges = [[x0, x1, 'both']];
+    if (spread) {
+      let s = Math.round((x0 + x1) / 2), m = 1e12;
+      for (let X = Math.round(x0 + (x1 - x0) * 0.38); X <= x0 + (x1 - x0) * 0.62; X++) {
+        let v = 0; for (let y = y0; y <= y1; y++) v += g[y * w + X];
+        if (v < m) { m = v; s = X; }
+      }
+      ranges = [[x0, s, 'L'], [s, x1, 'R']];
+    }
+    const span = (y1 - y0) * 0.3, hspan = (x1 - x0) * 0.25;
+    const topAt = X => { X = Math.round(X); for (let y = Math.max(0, y0 - 14); y < y0 + span && y < h - 3; y++) if (B(y * w + X) && B((y + 1) * w + X) && B((y + 2) * w + X)) return y; return y0; };
+    const botAt = X => { X = Math.round(X); for (let y = Math.min(h - 1, y1 + 14); y > y1 - span && y > 2; y--) if (B(y * w + X) && B((y - 1) * w + X) && B((y - 2) * w + X)) return y; return y1; };
+    const leftAt = (Y, a) => { Y = Math.round(Y); for (let X = Math.max(0, a - 14); X < a + hspan && X < w - 3; X++) if (B(Y * w + X) && B(Y * w + X + 1) && B(Y * w + X + 2)) return X; return a; };
+    const rightAt = (Y, b) => { Y = Math.round(Y); for (let X = Math.min(w - 1, b + 14); X > b - hspan && X > 2; X--) if (B(Y * w + X) && B(Y * w + X - 1) && B(Y * w + X - 2)) return X; return b; };
+    const N = (px, py) => ({ x: Math.min(1, Math.max(0, px / w)), y: Math.min(1, Math.max(0, py / h)) });
+    return ranges.map(([a, b, side]) => {
+      const xs = [], ts = [], bs = [];
+      for (let k = 0; k < 17; k++) { const X = a + (b - a) * (0.04 + 0.92 * k / 16); xs.push((X - a) / (b - a)); ts.push(topAt(X)); bs.push(botAt(X)); }
+      const fT = fitQ(xs, ts), fB = fitQ(xs, bs);
+      // side edges: sample many rows and fit a straight line, so a thumb near one corner cannot pull it out
+      const line = (fn, e) => {
+        const ys = [], xs2 = [];
+        for (let k = 0; k < 11; k++) { const Y = y0 + (y1 - y0) * (0.1 + 0.8 * k / 10); ys.push(Y); xs2.push(fn(Y, e)); }
+        const med = [...xs2].sort((p, q) => p - q)[5];
+        const keep = xs2.map(v => Math.abs(v - med) <= Math.max(4, (x1 - x0) * 0.03));
+        const Y = ys.filter((_, i) => keep[i]), X = xs2.filter((_, i) => keep[i]);
+        const my = Y.reduce((p, q) => p + q, 0) / Y.length, mx = X.reduce((p, q) => p + q, 0) / X.length;
+        let num = 0, den = 0; for (let i = 0; i < Y.length; i++) { num += (Y[i] - my) * (X[i] - mx); den += (Y[i] - my) ** 2; }
+        const sl = den ? num / den : 0; return yy => mx + sl * (yy - my);
+      };
+      let lf = () => a, rf = () => b;
+      if (side !== 'R') lf = line(leftAt, a);
+      if (side !== 'L') rf = line(rightAt, b);
+      const ty0 = fT(0), ty1 = fT(1), by0 = fB(0), by1 = fB(1);
+      const ins = w * 0.006, tIn = h * 0.004;
+      const la = lf(ty0) + (side !== 'R' ? ins : 0), lb = lf(by0) + (side !== 'R' ? ins : 0), ra = rf(ty1) - (side !== 'L' ? ins : 0), rb = rf(by1) - (side !== 'L' ? ins : 0);
+      return {
+        tl: N(la, fT(0) + tIn), tm: N((a + b) / 2, fT(0.5) + tIn), tr: N(ra, fT(1) + tIn),
+        bl: N(lb, fB(0) - tIn), bm: N((a + b) / 2, fB(0.5) - tIn), br: N(rb, fB(1) - tIn)
+      };
+    });
+  }
+
+  async function importPhoto({ blob, spread, rot }) {
+    const bm = await createImageBitmap(blob);
+    const s = Math.min(1, 2600 / Math.max(bm.width, bm.height));
+    const w = Math.round(bm.width * s), h = Math.round(bm.height * s);
+    const r = (((rot || 0) % 360) + 360) % 360, sw = r % 180 ? h : w, sh = r % 180 ? w : h;
+    const c = mk(sw, sh), x = ctx(c);
+    x.translate(sw / 2, sh / 2); x.rotate(r * Math.PI / 180); x.drawImage(bm, -w / 2, -h / 2, w, h);
+    if (bm.close) bm.close();
+    const photo = await enc(c, 0.9);
+    return { photo, sets: detect(c, spread), w: sw, h: sh };
+  }
+
+  function fingers(im) {
+    const { width: W, height: H, data: d } = im, m = new Uint8Array(W * H);
+    let n = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      if (x > W * 0.13 && x < W * 0.87 && y > H * 0.05 && y < H * 0.88) continue;
+      const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+      if (r > 85 && g > 35 && b > 15 && r > g && r > b && r - Math.min(g, b) > 22 && r - g > 12 && r < 252) { m[y * W + x] = 1; n++; }
+    }
+    if (n < W * H * 0.0008) return;
+    // grow the mask so the finger's edge and its soft shadow go too
+    const R = Math.max(6, Math.round(W * 0.012)), t = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) { let c = 0; for (let x = -R; x < W; x++) { if (x + R < W && m[y * W + x + R]) c++; if (x - R - 1 >= 0 && m[y * W + x - R - 1]) c--; if (x >= 0 && c > 0) t[y * W + x] = 1; } }
+    for (let x = 0; x < W; x++) { let c = 0; for (let y = -R; y < H; y++) { if (y + R < H && t[(y + R) * W + x]) c++; if (y - R - 1 >= 0 && t[(y - R - 1) * W + x]) c--; if (y >= 0 && c > 0) { const i = (y * W + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; } } }
+  }
+
+  function enhance(im, mode) {
+    if (mode === 'raw') return;
+    const { width: W, height: H, data: d } = im, Bk = 32, gw = Math.ceil(W / Bk), gh = Math.ceil(H / Bk);
+    let a = new Float32Array(gw * gh);
+    for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+      const i = (y * W + x) * 4, g = (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10, k = ((y / Bk) | 0) * gw + ((x / Bk) | 0);
+      if (g > a[k]) a[k] = g;
+    }
+    for (let p = 0; p < 2; p++) {
+      const n = new Float32Array(gw * gh);
+      for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+        let s = 0, c = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const X = x + dx, Y = y + dy; if (X >= 0 && Y >= 0 && X < gw && Y < gh) { s += a[Y * gw + X]; c++; } }
+        n[y * gw + x] = s / c;
+      }
+      a = n;
+    }
+    const lo = mode === 'bw' ? 85 : 35, hi = mode === 'bw' ? 238 : 248, k = 255 / (hi - lo);
+    for (let y = 0; y < H; y++) {
+      const gy = Math.min(gh - 1, Math.max(0, y / Bk - 0.5)), y0 = gy | 0, y1 = Math.min(gh - 1, y0 + 1), fy = gy - y0;
+      for (let x = 0; x < W; x++) {
+        const gx = Math.min(gw - 1, Math.max(0, x / Bk - 0.5)), x0 = gx | 0, x1 = Math.min(gw - 1, x0 + 1), fx = gx - x0;
+        const b = (a[y0 * gw + x0] * (1 - fx) + a[y0 * gw + x1] * fx) * (1 - fy) + (a[y1 * gw + x0] * (1 - fx) + a[y1 * gw + x1] * fx) * fy;
+        const f = 255 / Math.max(b, 30), i = (y * W + x) * 4;
+        if (mode === 'bw') { const g = ((d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10 * f - lo) * k; d[i] = d[i + 1] = d[i + 2] = g; }
+        else for (let c = 0; c < 3; c++) d[i + c] = (d[i + c] * f - lo) * k;
+      }
+    }
+  }
+
+  async function render({ photoId, photo, pts, mode, finger, erase }) {
+    const ph = await pixels(photoId, photo), P = {};
+    for (const k of K) P[k] = { x: pts[k].x * ph.w, y: pts[k].y * ph.h };
+    const cT = ctl(P.tl, P.tm, P.tr), cB = ctl(P.bl, P.bm, P.br);
+    let lt = 0, lb = 0, pa = P.tl, pb = P.bl;
+    for (let i = 1; i <= 32; i++) { const a = bz(P.tl, cT, P.tr, i / 32), b = bz(P.bl, cB, P.br, i / 32); lt += Math.hypot(a.x - pa.x, a.y - pa.y); lb += Math.hypot(b.x - pb.x, b.y - pb.y); pa = a; pb = b; }
+    let W = (lt + lb) / 2, H = (Math.hypot(P.bl.x - P.tl.x, P.bl.y - P.tl.y) + Math.hypot(P.br.x - P.tr.x, P.br.y - P.tr.y)) / 2;
+    const sc = Math.min(1.3, 1800 / Math.max(H, 1));
+    W = Math.max(40, Math.round(W * sc)); H = Math.max(40, Math.round(H * sc));
+    const out = new ImageData(W, H), o = out.data, d = ph.d, sw = ph.w, sh = ph.h;
+    for (let x = 0; x < W; x++) {
+      const u = x / (W - 1), a = bz(P.tl, cT, P.tr, u), b = bz(P.bl, cB, P.br, u);
+      for (let y = 0; y < H; y++) {
+        const v = y / (H - 1);
+        let sx = a.x + (b.x - a.x) * v, sy = a.y + (b.y - a.y) * v;
+        sx = sx < 0 ? 0 : sx > sw - 1.001 ? sw - 1.001 : sx; sy = sy < 0 ? 0 : sy > sh - 1.001 ? sh - 1.001 : sy;
+        const X = sx | 0, Y = sy | 0, fx = sx - X, fy = sy - Y, i = (Y * sw + X) * 4, j = i + sw * 4, q = (y * W + x) * 4;
+        for (let c = 0; c < 3; c++) { const t = d[i + c] + (d[i + 4 + c] - d[i + c]) * fx, bb = d[j + c] + (d[j + 4 + c] - d[j + c]) * fx; o[q + c] = t + (bb - t) * fy; }
+        o[q + 3] = 255;
+      }
+    }
+    if (finger) fingers(out);
+    enhance(out, mode);
+    const c = mk(W, H), x = ctx(c); x.putImageData(out, 0, 0);
+    if (erase && erase.length) {
+      x.strokeStyle = '#fff'; x.fillStyle = '#fff'; x.lineCap = 'round'; x.lineJoin = 'round';
+      for (const s of erase) {
+        x.lineWidth = s.r * 2 * W; x.beginPath();
+        s.p.forEach(([px, py], i) => i ? x.lineTo(px * W, py * H) : x.moveTo(px * W, py * H));
+        if (s.p.length === 1) { x.arc(s.p[0][0] * W, s.p[0][1] * H, s.r * W, 0, 7); x.fill(); } else x.stroke();
+      }
+    }
+    const out2 = await enc(c, 0.86);
+    const tw = 260, th = Math.round(H * tw / W), tc = mk(tw, th); tc.getContext('2d').drawImage(c, 0, 0, tw, th);
+    const thumb = await enc(tc, 0.8);
+    // ink map 160x220 for spotting double shots
+    const SW = 160, SH = 220, scv = mk(SW, SH), sx2 = ctx(scv); sx2.drawImage(c, 0, 0, SW, SH);
+    const sd = sx2.getImageData(0, 0, SW, SH).data; let mean = 0;
+    for (let i = 0; i < SW * SH; i++) mean += sd[i * 4 + 1];
+    mean /= SW * SH;
+    const sig = new Uint8Array(SW * SH / 8), thr = Math.min(170, mean * 0.8);
+    for (let i = 0; i < SW * SH; i++) if (sd[i * 4 + 1] < thr) sig[i >> 3] |= 1 << (i & 7);
+    return { out: out2, thumb, w: W, h: H, sig };
+  }
+
+  const api = { importPhoto, render, ping: async () => { try { return !!mk(2, 2).getContext('2d'); } catch (e) { return false; } } };
+  if (inWorker) {
+    self.onmessage = async e => {
+      const { id, type, ...a } = e.data;
+      try { const r = await api[type](a); self.postMessage({ id, ok: true, r }); }
+      catch (err) { self.postMessage({ id, ok: false, err: String(err && err.message || err) }); }
+    };
+  } else {
+    window.UnmassProc = api;
+  }
+})();
